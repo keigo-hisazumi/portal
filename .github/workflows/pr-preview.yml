@@ -7,7 +7,7 @@
 # 実プロジェクトに合わせて以下を確認してください:
 #   - ベースパスの環境変数名（VITE_BASE_PATH など）
 #   - ビルドコマンド（npm run build など）
-#   - publish_dir（ビルド出力ディレクトリ）
+#   - ビルド出力ディレクトリ（scripts/publish-gh-pages.sh に渡す ./dist）
 #
 # Vite はベースパス用の環境変数を自動では読みません。`vite.config.ts` に
 # `base: process.env.VITE_BASE_PATH ?? '/'` を設定しないと、Pages 上でアセットが 404 になり画面が真っ白になります。
@@ -24,11 +24,11 @@ on:
 permissions:
   contents: read
 
-# 本番デプロイ（deploy.yml）と同じ group で直列化し、gh-pages への
-# 同時 push による競合（pr-* プレビューの消失）を防ぐ。
+# PR ごとに直列化し、同じ PR の古い実行は取り消す。本番デプロイ（deploy.yml）とは group を分け、
+# gh-pages への同時 push の競合は scripts/publish-gh-pages.sh の再試行で吸収する。
 concurrency:
-  group: gh-pages-deploy
-  cancel-in-progress: false
+  group: pr-preview-${{ github.event.number }}
+  cancel-in-progress: true
 
 jobs:
   detect:
@@ -88,12 +88,12 @@ jobs:
         run: npm run build
 
       - name: gh-pages への PR プレビューのデプロイ
-        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./dist
-          destination_dir: pr-${{ github.event.number }}
-          keep_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          scripts/publish-gh-pages.sh deploy ./dist "pr-$PR_NUMBER" "preview: PR #$PR_NUMBER ($HEAD_SHA)"
 
       - name: プレビュー URL のコメント投稿
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
@@ -145,31 +145,21 @@ jobs:
     permissions:
       contents: write
     needs: detect
-    if: github.event.action == 'closed' && needs.detect.outputs.has-package-json == 'true'
+    # Dependabot の PR はプレビューを作らないため、削除も不要
+    if: >-
+      github.event.action == 'closed'
+      && needs.detect.outputs.has-package-json == 'true'
+      && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: gh-pages からプレビューディレクトリを削除
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.number }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          if ! git ls-remote --exit-code origin gh-pages; then
-            echo "gh-pages ブランチが存在しないため、クリーンアップをスキップします"
-            exit 0
-          fi
-
-          git fetch origin gh-pages
-          git checkout gh-pages
-
-          if [ -d "pr-${{ github.event.number }}" ]; then
-            git rm -rf "pr-${{ github.event.number }}"
-            git commit -m "chore: PR #${{ github.event.number }} のプレビューを削除"
-            git push origin gh-pages
-          else
-            echo "プレビューディレクトリ pr-${{ github.event.number }} が見つかりません、スキップします"
-          fi
+          scripts/publish-gh-pages.sh remove "pr-$PR_NUMBER" "chore: PR #$PR_NUMBER のプレビューを削除"

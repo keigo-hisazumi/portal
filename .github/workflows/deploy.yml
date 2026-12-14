@@ -4,7 +4,7 @@
 # 実プロジェクトに合わせて以下を確認してください:
 #   - ベースパスの環境変数名（VITE_BASE_PATH など）
 #   - ビルドコマンド（npm run build など）
-#   - publish_dir（ビルド出力ディレクトリ）
+#   - ビルド出力ディレクトリ（scripts/publish-gh-pages.sh に渡す ./dist）
 #
 # Vite はベースパス用の環境変数を自動では読みません。`vite.config.ts` に
 # `base: process.env.VITE_BASE_PATH ?? '/'` を設定しないと、Pages 上でアセットが 404 になり画面が真っ白になります。
@@ -22,11 +22,12 @@ on:
 permissions:
   contents: read
 
-# 本番デプロイと PR プレビューデプロイは同じ gh-pages ブランチへ push する。
-# 別々の concurrency group だと同時実行で push が競合し、開設中 PR の
-# pr-* プレビューが消える（keep_files も救えない）。共通 group で直列化する。
+# 本番デプロイは専用の group で直列化する（連続マージ時は待機中の古い実行が新しい実行に置き換わる）。
+# PR プレビュー（pr-preview.yml）とは group を分け、gh-pages への同時 push の競合は
+# scripts/publish-gh-pages.sh の再試行で吸収する。共通 group にすると、PR クローズ時の
+# プレビュー削除が待機中の本番デプロイを押し出してキャンセルさせてしまう。
 concurrency:
-  group: gh-pages-deploy
+  group: gh-pages-production
   cancel-in-progress: false
 
 jobs:
@@ -60,6 +61,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # 連続マージで古い実行がキャンセルされても取りこぼさないよう、常に main の最新をビルドする
+          ref: ${{ github.event.pull_request.base.ref || github.ref }}
           persist-credentials: false
       - name: Node.js のセットアップ
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -74,9 +77,8 @@ jobs:
         env:
           NODE_ENV: production
       - name: GitHub Pages へのデプロイ
-        uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          publish_dir: ./dist
-          keep_files: true
-          exclude_assets: 'pr-*'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # ルートを更新する（pr-* のプレビューは保持し、それ以外の古いファイルは削除する）
+        run: |
+          scripts/publish-gh-pages.sh deploy ./dist . "deploy: $(git rev-parse HEAD)"
